@@ -18,3 +18,7 @@ jobs:
         run: |
           pip install flake8
           flake8
+      - name: Test
+        run: |
+          pip install pytest
+          pytest -q
