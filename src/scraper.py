@@ -34,12 +34,10 @@ def extract_embedded_json(html: str, marker: str = '"Listing"') -> Optional[dict
     for sc in scripts:
         if marker not in sc:
             continue
-        # try to find JSON starting at first '{'
         jstart = sc.find('{')
         if jstart == -1:
             continue
         jtxt = sc[jstart:]
-        # Some scripts may have trailing JS after the JSON; try progressively smaller slices until json.loads succeeds
         for end in range(len(jtxt), 1000, -1):
             try:
                 obj = json.loads(jtxt[:end])
@@ -50,22 +48,44 @@ def extract_embedded_json(html: str, marker: str = '"Listing"') -> Optional[dict
 
 
 def parse_listings_from_json(obj: dict) -> List[Dict[str, Optional[str]]]:
-    """Extract listings from the Carousell app-state JSON structure."""
+    """Extract listings from Carousell app-state JSON structure. Handles multiple possible locations."""
     out: List[Dict[str, Optional[str]]] = []
-    try:
-        listing = obj.get('Listing') or obj.get('listing')
-        if not listing:
-            # try nested search
-            listing = obj
-        listings_map = listing.get('listingsMap') if isinstance(listing, dict) else None
-        if listings_map and isinstance(listings_map, dict):
+
+    # 1) SearchListing.listingCards (observed on search pages)
+    sl = obj.get('SearchListing') or obj.get('searchListing')
+    if isinstance(sl, dict):
+        cards = sl.get('listingCards')
+        if isinstance(cards, list):
+            for c in cards:
+                title = c.get('title') or None
+                price_text = c.get('price') or c.get('price_text') or None
+                price = None
+                if price_text:
+                    m = re.search(r"([0-9\.,]+)", price_text)
+                    if m:
+                        try:
+                            price = float(m.group(1).replace(',', ''))
+                        except Exception:
+                            price = None
+                url = None
+                lid = c.get('listingID') or c.get('id') or None
+                if lid:
+                    url = urllib.parse.urljoin('https://www.carousell.sg', f"/p/{lid}")
+                out.append({'title': title, 'url': url, 'price': price})
+            if out:
+                return out
+
+    # 2) Listing.listingsMap (fallback)
+    listing = obj.get('Listing') or obj.get('listing')
+    if isinstance(listing, dict):
+        listings_map = listing.get('listingsMap')
+        if isinstance(listings_map, dict):
             for key, val in listings_map.items():
                 if not isinstance(val, dict):
                     continue
-                title = val.get('title') or val.get('name') or None
+                title = val.get('title') or None
                 price = None
-                if 'price' in val and val.get('price') is not None:
-                    # price may be numeric or string
+                if 'price' in val and val.get('price'):
                     try:
                         price = float(val.get('price'))
                     except Exception:
@@ -77,32 +97,25 @@ def parse_listings_from_json(obj: dict) -> List[Dict[str, Optional[str]]]:
                     m = re.search(r"([0-9\.,]+)", val.get('price_formatted') or '')
                     if m:
                         price = float(m.group(1).replace(',', ''))
-                elif 'priceText' in val:
-                    m = re.search(r"([0-9\.,]+)", val.get('priceText') or '')
-                    if m:
-                        price = float(m.group(1).replace(',', ''))
-
                 url = None
                 if 'slug' in val and isinstance(val.get('slug'), str):
                     url = urllib.parse.urljoin('https://www.carousell.sg', f"/p/{val.get('slug')}")
                 elif 'id' in val:
                     url = urllib.parse.urljoin('https://www.carousell.sg', f"/p/{val.get('id')}")
-
                 out.append({'title': title, 'url': url, 'price': price})
-    except Exception:
-        pass
+            if out:
+                return out
+
     return out
 
 
 def parse_listings(html: str) -> List[Dict[str, Optional[str]]]:
-    # First, try to extract embedded JSON used by site
     obj = extract_embedded_json(html)
     if obj:
         items = parse_listings_from_json(obj)
         if items:
             return items
 
-    # Fallback to HTML parsing
     soup = BeautifulSoup(html, 'lxml')
     results: List[Dict[str, Optional[str]]] = []
 
@@ -137,7 +150,6 @@ def parse_listings(html: str) -> List[Dict[str, Optional[str]]]:
             seen.add(key)
             results.append({"title": title or None, "url": url, "price": price})
 
-    # fallback anchors
     if not results:
         for a in soup.select('a[href]'):
             text = a.get_text(strip=True)
@@ -212,7 +224,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Network error: {e}", file=sys.stderr)
         return 2
 
-    filtered = filter_items(results, args.keywords, args.min_price, args.max_price)
+    # When results were collected by doing per-keyword searches we don't need to re-filter by keywords here.
+    if args.keywords:
+        filtered = filter_items(results, None, args.min_price, args.max_price)
+    else:
+        filtered = filter_items(results, args.keywords, args.min_price, args.max_price)
 
     # dedupe by url+title
     seen = set()
