@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 """Carousel scraping starter with keyword and price-range filters.
-
-Usage examples:
-  python src/scraper.py --keywords bike phone --min-price 10 --max-price 200 --pages 2
-  python src/scraper.py --url https://www.carousell.sg/search/products/?query=bike
-
-Notes: Adjust selectors in parse_listings for the target site if results are incomplete.
+Enhanced to parse embedded JSON used by Carousell to extract listings reliably.
 """
 from __future__ import annotations
 
@@ -21,53 +16,120 @@ import requests
 from bs4 import BeautifulSoup
 
 
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0 Safari/537.36"
+}
+
+
 def fetch(url: str, sleep: float = 0.5) -> str:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; carousell-scraper/0.1; +https://example.com)"
-    }
-    r = requests.get(url, headers=headers, timeout=15)
+    r = requests.get(url, headers=HEADERS, timeout=15)
     r.raise_for_status()
     time.sleep(sleep)
     return r.text
 
 
-def extract_price(text: Optional[str]) -> Optional[float]:
-    if not text:
-        return None
-    # find numbers like 1,234 or 1234 or 12.34
-    m = re.search(r"([0-9\.,]+)", text.replace('\u00A0', ' '))
-    if not m:
-        return None
-    num = m.group(1).replace(',', '').strip()
+def extract_embedded_json(html: str, marker: str = '"Listing"') -> Optional[dict]:
+    """Find large JSON blob in <script> blocks that contains marker (e.g. '"Listing"') and return parsed object."""
+    scripts = re.findall(r'<script[^>]*>(.*?)</script>', html, flags=re.S | re.I)
+    for sc in scripts:
+        if marker not in sc:
+            continue
+        # try to find JSON starting at first '{'
+        jstart = sc.find('{')
+        if jstart == -1:
+            continue
+        jtxt = sc[jstart:]
+        # Some scripts may have trailing JS after the JSON; try progressively smaller slices until json.loads succeeds
+        for end in range(len(jtxt), 1000, -1):
+            try:
+                obj = json.loads(jtxt[:end])
+                return obj
+            except Exception:
+                continue
+    return None
+
+
+def parse_listings_from_json(obj: dict) -> List[Dict[str, Optional[str]]]:
+    """Extract listings from the Carousell app-state JSON structure."""
+    out: List[Dict[str, Optional[str]]] = []
     try:
-        return float(num)
-    except ValueError:
-        return None
+        listing = obj.get('Listing') or obj.get('listing')
+        if not listing:
+            # try nested search
+            listing = obj
+        listings_map = listing.get('listingsMap') if isinstance(listing, dict) else None
+        if listings_map and isinstance(listings_map, dict):
+            for key, val in listings_map.items():
+                if not isinstance(val, dict):
+                    continue
+                title = val.get('title') or val.get('name') or None
+                price = None
+                if 'price' in val and val.get('price') is not None:
+                    # price may be numeric or string
+                    try:
+                        price = float(val.get('price'))
+                    except Exception:
+                        try:
+                            price = float(re.sub(r"[^0-9.]", "", str(val.get('price'))))
+                        except Exception:
+                            price = None
+                elif 'price_formatted' in val:
+                    m = re.search(r"([0-9\.,]+)", val.get('price_formatted') or '')
+                    if m:
+                        price = float(m.group(1).replace(',', ''))
+                elif 'priceText' in val:
+                    m = re.search(r"([0-9\.,]+)", val.get('priceText') or '')
+                    if m:
+                        price = float(m.group(1).replace(',', ''))
+
+                url = None
+                if 'slug' in val and isinstance(val.get('slug'), str):
+                    url = urllib.parse.urljoin('https://www.carousell.sg', f"/p/{val.get('slug')}")
+                elif 'id' in val:
+                    url = urllib.parse.urljoin('https://www.carousell.sg', f"/p/{val.get('id')}")
+
+                out.append({'title': title, 'url': url, 'price': price})
+    except Exception:
+        pass
+    return out
 
 
 def parse_listings(html: str) -> List[Dict[str, Optional[str]]]:
-    soup = BeautifulSoup(html, "lxml")
+    # First, try to extract embedded JSON used by site
+    obj = extract_embedded_json(html)
+    if obj:
+        items = parse_listings_from_json(obj)
+        if items:
+            return items
+
+    # Fallback to HTML parsing
+    soup = BeautifulSoup(html, 'lxml')
     results: List[Dict[str, Optional[str]]] = []
 
-    # Try several common listing container selectors
     selectors = ["article", "div.listing", "div.card", "li.product", "div.product", "div.item", "div[class*='listing']"]
     seen = set()
 
     for sel in selectors:
         for el in soup.select(sel):
-            a = el.find("a", href=True)
+            a = el.find('a', href=True)
             title = None
             url = None
             if a:
                 title = a.get_text(strip=True)
-                url = urllib.parse.urljoin("https://www.carousell.sg", a["href"]) if a.get('href') else None
+                url = urllib.parse.urljoin('https://www.carousell.sg', a['href']) if a.get('href') else None
             else:
                 title = el.get_text(strip=True)[:200]
 
-            # price selectors
-            price_el = el.select_one(".price, .listing-price, .amount, [class*='price']")
+            price_el = el.select_one('.price, .listing-price, .amount, [class*="price"]')
             price_text = price_el.get_text(strip=True) if price_el else None
-            price = extract_price(price_text)
+            price = None
+            if price_text:
+                m = re.search(r"([0-9\.,]+)", price_text.replace('\u00A0', ' '))
+                if m:
+                    try:
+                        price = float(m.group(1).replace(',', ''))
+                    except Exception:
+                        price = None
 
             key = (title, url, price)
             if key in seen:
@@ -75,12 +137,12 @@ def parse_listings(html: str) -> List[Dict[str, Optional[str]]]:
             seen.add(key)
             results.append({"title": title or None, "url": url, "price": price})
 
-    # fallback: anchors
+    # fallback anchors
     if not results:
-        for a in soup.select("a[href]"):
+        for a in soup.select('a[href]'):
             text = a.get_text(strip=True)
             if text and len(text) > 3:
-                url = urllib.parse.urljoin("https://www.carousell.sg", a["href"])
+                url = urllib.parse.urljoin('https://www.carousell.sg', a['href'])
                 results.append({"title": text, "url": url, "price": None})
 
     return results
@@ -94,11 +156,12 @@ def filter_items(items: List[Dict[str, Optional[str]]], keywords: Optional[List[
 
     out: List[Dict[str, Optional[str]]] = []
     for it in items:
-        title = (it.get("title") or "").lower()
-        price = it.get("price")
+        title = (it.get('title') or '')
+        title_l = title.lower() if title else ''
+        price = it.get('price')
 
         if kws:
-            if not any(k in title for k in kws):
+            if not any(k in title_l for k in kws):
                 continue
 
         if min_price is not None and (price is None or price < min_price):
@@ -111,7 +174,6 @@ def filter_items(items: List[Dict[str, Optional[str]]], keywords: Optional[List[
 
 
 def build_search_url(keyword: str, page: int = 1) -> str:
-    # Carousell search URL pattern (works for sg site): /search/products/?query=...&page=...
     q = urllib.parse.quote_plus(keyword)
     if page <= 1:
         return f"https://sg.carousell.com/search/products/?query={q}"
@@ -119,13 +181,13 @@ def build_search_url(keyword: str, page: int = 1) -> str:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="Carousel scraping starter with keyword and price filters")
-    p.add_argument("--url", help="Starting URL (if provided, keywords are ignored)")
-    p.add_argument("--keywords", nargs="*", help="Keywords to search for (space-separated) or use --url")
-    p.add_argument("--min-price", type=float, help="Minimum price filter")
-    p.add_argument("--max-price", type=float, help="Maximum price filter")
-    p.add_argument("--pages", type=int, default=1, help="Number of pages to fetch per keyword")
-    p.add_argument("--output", help="Write JSON output to file")
+    p = argparse.ArgumentParser(description='Carousel scraping starter with keyword and price filters')
+    p.add_argument('--url', help='Starting URL (if provided, keywords are ignored)')
+    p.add_argument('--keywords', nargs='*', help='Keywords to search for (space-separated) or use --url')
+    p.add_argument('--min-price', type=float, help='Minimum price filter')
+    p.add_argument('--max-price', type=float, help='Maximum price filter')
+    p.add_argument('--pages', type=int, default=1, help='Number of pages to fetch per keyword')
+    p.add_argument('--output', help='Write JSON output to file')
     args = p.parse_args(argv)
 
     results: List[Dict[str, Optional[str]]] = []
@@ -142,9 +204,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"Fetching: {url}", file=sys.stderr)
                     html = fetch(url)
                     items = parse_listings(html)
+                    print(f"Found {len(items)} items for keyword {kw} page {page}", file=sys.stderr)
                     results.extend(items)
         else:
-            p.error("Either --url or --keywords must be provided")
+            p.error('Either --url or --keywords must be provided')
     except requests.RequestException as e:
         print(f"Network error: {e}", file=sys.stderr)
         return 2
@@ -155,7 +218,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     seen = set()
     uniq: List[Dict[str, Optional[str]]] = []
     for it in filtered:
-        key = (it.get("title"), it.get("url"))
+        key = (it.get('title'), it.get('url'))
         if key in seen:
             continue
         seen.add(key)
@@ -164,11 +227,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(json.dumps(uniq, indent=2, ensure_ascii=False))
 
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
+        with open(args.output, 'w', encoding='utf-8') as f:
             json.dump(uniq, f, indent=2, ensure_ascii=False)
 
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     raise SystemExit(main())
