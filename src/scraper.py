@@ -173,7 +173,8 @@ def filter_items(items: List[Dict[str, Optional[str]]], keywords: Optional[List[
         price = it.get('price')
 
         if kws:
-            if not any(k in title_l for k in kws):
+            # require all keywords to appear in the title
+            if not all(k in title_l for k in kws):
                 continue
 
         if min_price is not None and (price is None or price < min_price):
@@ -225,10 +226,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     # When results were collected by doing per-keyword searches we don't need to re-filter by keywords here.
-    if args.keywords:
-        filtered = filter_items(results, None, args.min_price, args.max_price)
-    else:
-        filtered = filter_items(results, args.keywords, args.min_price, args.max_price)
+    filtered = filter_items(results, args.keywords, args.min_price, args.max_price)
 
     # dedupe by url+title
     seen = set()
