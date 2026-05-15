@@ -164,7 +164,8 @@ def filter_items(items: List[Dict[str, Optional[str]]], keywords: Optional[List[
         txt = ((it.get('title') or '') + ' ' + (it.get('description') or '')).lower()
         price = it.get('price')
         if kws:
-            if not all(k in txt for k in kws):
+            # keep items matching ANY keyword (OR logic)
+            if not any(k in txt for k in kws):
                 continue
         if min_price is not None and (price is None or price < min_price):
             continue
@@ -177,8 +178,8 @@ def filter_items(items: List[Dict[str, Optional[str]]], keywords: Optional[List[
 def build_search_url(keyword: str, page: int = 1) -> str:
     q = urllib.parse.quote_plus(keyword)
     if page <= 1:
-        return f"https://sg.carousell.com/search/products/?query={q}"
-    return f"https://sg.carousell.com/search/products/?query={q}&page={page}"
+        return f"https://www.carousell.sg/search/products/?query={q}"
+    return f"https://www.carousell.sg/search/products/?query={q}&page={page}"
 
 
 def append_page_to_url(url: str, page: int) -> str:
