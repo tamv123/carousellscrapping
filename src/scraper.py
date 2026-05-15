@@ -21,6 +21,16 @@ HEADERS = {
 }
 OUT_DIR = "outputs"
 
+# Condition ranking: lower index = better condition
+CONDITION_RANK = {
+    "brand new": 0,
+    "like new": 1,
+    "lightly used": 2,
+    "well used": 3,
+    "used": 4,
+    "heavily used": 5,
+}
+
 
 def slugify(s: str) -> str:
     s = s.strip().lower()
@@ -55,7 +65,6 @@ def extract_embedded_json(html: str, marker: str = '"Listing"') -> Optional[dict
 
 
 def extract_description_from_card(card: dict) -> str:
-    # Look into belowFold paragraphs and aboveFold headers for description
     parts = []
     for area in ('aboveFold','belowFold'):
         for part in card.get(area, []) if isinstance(card.get(area, []), list) else []:
@@ -67,6 +76,25 @@ def extract_description_from_card(card: dict) -> str:
             if comp == 'paragraph' and part.get('stringContent'):
                 parts.append(part.get('stringContent'))
     return '\n'.join(parts).strip()
+
+
+def extract_condition(card: dict) -> Optional[str]:
+    """Extract item condition from belowFold paragraphs."""
+    for part in card.get('belowFold', []):
+        if not isinstance(part, dict) or part.get('component') != 'paragraph':
+            continue
+        text = (part.get('stringContent') or '').strip()
+        if text.lower() in CONDITION_RANK:
+            return text
+    return None
+
+
+def has_buyer_protection(card: dict) -> bool:
+    """Check if the listing has Buyer Protection (Buy button enabled)."""
+    for tag in card.get('tags', []):
+        if isinstance(tag, dict) and tag.get('content') == 'Buyer Protection':
+            return True
+    return False
 
 
 def parse_listings_from_json(obj: dict) -> List[Dict[str, Optional[str]]]:
@@ -90,7 +118,16 @@ def parse_listings_from_json(obj: dict) -> List[Dict[str, Optional[str]]]:
             if lid:
                 url = urllib.parse.urljoin('https://www.carousell.sg', f"/p/{lid}")
             desc = extract_description_from_card(c)
-            out.append({'title': title, 'description': desc, 'url': url, 'price': price})
+            condition = extract_condition(c)
+            buy_enabled = has_buyer_protection(c)
+            out.append({
+                'title': title,
+                'description': desc,
+                'url': url,
+                'price': price,
+                'condition': condition,
+                'buyer_protection': buy_enabled,
+            })
         if out:
             return out
     # fallback to Listing.listingsMap
@@ -157,8 +194,17 @@ def parse_listings_html(html: str) -> List[Dict[str, Optional[str]]]:
     return results
 
 
-def filter_items(items: List[Dict[str, Optional[str]]], keywords: Optional[List[str]] = None, min_price: Optional[float] = None, max_price: Optional[float] = None) -> List[Dict[str, Optional[str]]]:
+def filter_items(
+    items: List[Dict[str, Optional[str]]],
+    keywords: Optional[List[str]] = None,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    max_condition: Optional[str] = None,
+    category_keywords: Optional[List[str]] = None,
+) -> List[Dict[str, Optional[str]]]:
     kws = [k.lower() for k in keywords] if keywords else []
+    cat_kws = [k.lower() for k in category_keywords] if category_keywords else []
+    max_cond_rank = CONDITION_RANK.get((max_condition or '').lower(), None)
     out = []
     for it in items:
         txt = ((it.get('title') or '') + ' ' + (it.get('description') or '')).lower()
@@ -170,15 +216,26 @@ def filter_items(items: List[Dict[str, Optional[str]]], keywords: Optional[List[
             continue
         if max_price is not None and (price is None or price > max_price):
             continue
+        # Condition filter: only keep items at or better than max_condition
+        if max_cond_rank is not None:
+            cond = (it.get('condition') or '').lower()
+            item_rank = CONDITION_RANK.get(cond)
+            if item_rank is None or item_rank > max_cond_rank:
+                continue
+        # Category keyword filter: at least one category keyword must appear
+        if cat_kws:
+            if not any(ck in txt for ck in cat_kws):
+                continue
         out.append(it)
     return out
 
 
 def build_search_url(keyword: str, page: int = 1) -> str:
-    q = urllib.parse.quote_plus(keyword)
+    q = urllib.parse.quote(keyword)
+    base = f"https://www.carousell.sg/search/{q}?addRecent=true&canChangeKeyword=true&includeSuggestions=true&t-search_query_source=direct_search"
     if page <= 1:
-        return f"https://sg.carousell.com/search/products/?query={q}"
-    return f"https://sg.carousell.com/search/products/?query={q}&page={page}"
+        return base
+    return f"{base}&page={page}"
 
 
 def append_page_to_url(url: str, page: int) -> str:
@@ -206,6 +263,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument('--max-price', type=float, help='Maximum price filter')
     p.add_argument('--pages', type=int, default=1, help='Number of pages to fetch')
     p.add_argument('--output', help='Write JSON output to file')
+    p.add_argument('--condition', default=None,
+                   choices=['brand new', 'like new', 'lightly used', 'well used', 'used', 'heavily used'],
+                   help='Maximum acceptable condition (e.g. "lightly used" keeps Brand new, Like new, Lightly used)')
+    p.add_argument('--category', nargs='*', default=None,
+                   help='Category keywords to filter (e.g. "road" for road bikes); matches if any appear in title/description')
     args = p.parse_args(argv)
 
     if args.url and args.keywords:
@@ -258,12 +320,30 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # apply keyword filter if provided
     kws = args.keywords if args.keywords else None
-    filtered = filter_items(uniq, kws, args.min_price, args.max_price)
+    filtered = filter_items(uniq, kws, args.min_price, args.max_price,
+                            max_condition=args.condition,
+                            category_keywords=args.category)
 
     if args.output:
         with open(args.output, 'w', encoding='utf-8') as f:
             json.dump(filtered, f, indent=2, ensure_ascii=False)
         print(f'Wrote {len(filtered)} results to {args.output}', file=sys.stderr)
+
+    # Print formatted summary to stderr
+    if filtered:
+        print(f'\n{"="*90}', file=sys.stderr)
+        print(f'  {"#":>3}  {"Title":<50} {"Price":>8}  {"Condition":<14} {"Buy"}', file=sys.stderr)
+        print(f'{"="*90}', file=sys.stderr)
+        for i, it in enumerate(filtered, 1):
+            title = (it.get('title') or '')[:50]
+            price = f"S${it['price']:.2f}" if it.get('price') is not None else 'N/A'
+            cond = it.get('condition') or 'Unknown'
+            buy_flag = '🛒 YES' if it.get('buyer_protection') else '  ---'
+            print(f'  {i:>3}  {title:<50} {price:>8}  {cond:<14} {buy_flag}', file=sys.stderr)
+        print(f'{"="*90}', file=sys.stderr)
+        print(f'  Total: {len(filtered)} results', file=sys.stderr)
+    else:
+        print('No results matched the filters.', file=sys.stderr)
 
     print(json.dumps(filtered, indent=2, ensure_ascii=False))
     return 0
