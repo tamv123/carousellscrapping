@@ -1,4 +1,4 @@
-from src.scraper import parse_listings
+from src.scraper import parse_listings_html
 
 SAMPLE_HTML = '''
 <html>
@@ -17,8 +17,8 @@ SAMPLE_HTML = '''
 
 
 def test_parse_listings_finds_items():
-    items = parse_listings(SAMPLE_HTML)
+    items = parse_listings_html(SAMPLE_HTML)
     assert len(items) == 2
     assert items[0]['title'] == 'Nice bike'
-    assert items[0]['url'] == '/p/1'
-    assert items[0]['price'] == '$100'
+    assert items[0]['url'] == 'https://www.carousell.sg/p/1'
+    assert items[0]['price'] == 100.0
